@@ -3,12 +3,13 @@ import base64
 import time
 import uuid
 import random
+import json
 from io import BytesIO
 
-# --- [新增] 引入 Pillow 用于生成图片验证码 ---
+# --- 引入 Pillow 用于生成图片验证码 ---
 from PIL import Image, ImageDraw, ImageFont
 
-# --- [新增] 引入 OpenCV 和 NumPy 用于图像处理 ---
+# --- 引入 OpenCV 和 NumPy 用于图像处理 ---
 import cv2
 import numpy as np
 # -------------------------------------------
@@ -50,7 +51,7 @@ app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
 
 # 初始化各平台 SDK 客户端
 baidu_client = AipSpeech(BAIDU_APP_ID, BAIDU_API_KEY, BAIDU_SECRET_KEY)
-client = OpenAI(api_key=ALIYUN_API_KEY, base_url=ALIYUN_BASE_URL)
+client = OpenAI(api_key=ALIYUN_API_KEY, base_url=ALIYUN_BASE_URL)  # 阿里云 Qwen-VL
 xai_client = OpenAI(api_key=GROK_API_KEY, base_url="https://api.x.ai/v1")
 
 visual_service = VisualService()
@@ -58,7 +59,7 @@ visual_service.set_ak(VOLC_IA_AK)
 visual_service.set_sk(VOLC_IA_SK)
 password_validator = PasswordValidator()
 
-# --- [新增] 内存验证码存储 (格式: {captcha_id: {"answer": "12", "expires": timestamp}}) ---
+# --- 内存验证码存储 (格式: {captcha_id: {"answer": "12", "expires": timestamp}}) ---
 CAPTCHA_STORE = {}
 
 
@@ -71,8 +72,6 @@ def cleanup_captchas():
 
 
 # -------------------------------------------------------------------------
-
-
 # --- 辅助函数：构建动态 URL ---
 def build_file_url(subpath, filename):
     base_url = request.host_url.rstrip('/')
@@ -94,7 +93,7 @@ def create_transparent_sketch(image_bytes):
     return rgba
 
 
-# --- [新增] 辅助函数：校验验证码 ---
+# --- 辅助函数：校验验证码 ---
 def verify_captcha(captcha_id, captcha_answer):
     cleanup_captchas()  # 每次校验时顺便清理过期数据
     if not captcha_id or not captcha_answer:
@@ -113,10 +112,9 @@ def verify_captcha(captcha_id, captcha_answer):
     return True, "验证通过"
 
 
-# -------------------------------------------
-
-
-# --- [新增] 0. 获取验证码接口 ---
+# =========================================================================
+# ==================== 0. 获取验证码接口 ====================================
+# =========================================================================
 @app.route('/api/captcha', methods=['GET'])
 def get_captcha():
     # 1. 生成简单的数学题
@@ -133,11 +131,10 @@ def get_captcha():
 
     # 2. 生成图片 (使用柔和的黄色系，避开红色)
     width, height = 120, 40
-    # 背景色：浅黄色
     image = Image.new('RGB', (width, height), color=(255, 250, 205))
     draw = ImageDraw.Draw(image)
 
-    # 绘制干扰线 (暖黄色)
+    # 绘制干扰线
     for _ in range(5):
         x1, y1 = random.randint(0, width), random.randint(0, height)
         x2, y2 = random.randint(0, width), random.randint(0, height)
@@ -148,26 +145,22 @@ def get_captcha():
         x, y = random.randint(0, width), random.randint(0, height)
         draw.point((x, y), fill=(218, 165, 32))
 
-    # 尽量加载默认字体，按需调整位置
     try:
         font = ImageFont.load_default()
     except Exception:
         font = None
 
-    # 文字颜色：深黄色/棕色
     draw.text((15, 10), text, font=font, fill=(139, 101, 8))
 
-    # 3. 转为 Base64
     buffered = BytesIO()
     image.save(buffered, format="PNG")
     img_base64 = base64.b64encode(buffered.getvalue()).decode()
     img_data_url = f"data:image/png;base64,{img_base64}"
 
-    # 4. 存储答案
     captcha_id = str(uuid.uuid4())
     CAPTCHA_STORE[captcha_id] = {
         "answer": answer,
-        "expires": time.time() + 300  # 5分钟有效期
+        "expires": time.time() + 300
     }
 
     return jsonify({
@@ -176,10 +169,9 @@ def get_captcha():
     })
 
 
-# -------------------------------------------
-
-
-# --- 1. 用户认证模块 ---
+# =========================================================================
+# ==================== 1. 用户认证模块 ======================================
+# =========================================================================
 @app.route('/register', methods=['POST'])
 def register():
     data = request.json
@@ -187,7 +179,6 @@ def register():
     captcha_id = data.get('captcha_id')
     captcha_answer = data.get('captcha_answer')
 
-    # [新增] 校验验证码
     is_valid_captcha, captcha_msg = verify_captcha(captcha_id, captcha_answer)
     if not is_valid_captcha:
         return jsonify({"error": captcha_msg}), 400
@@ -206,12 +197,10 @@ def login():
     captcha_id = data.get('captcha_id')
     captcha_answer = data.get('captcha_answer')
 
-    # [新增] 校验验证码
     is_valid_captcha, captcha_msg = verify_captcha(captcha_id, captcha_answer)
     if not is_valid_captcha:
         return jsonify({"error": captcha_msg}), 400
 
-    # 密码安全校验
     is_valid_pwd, errors = password_validator.validate(password, username)
     if not is_valid_pwd:
         return jsonify({"error": "密码不合规", "details": errors}), 400
@@ -220,7 +209,9 @@ def login():
     return jsonify({"message": message}) if success else (jsonify({"error": message}), 401)
 
 
-# --- 2. 核心分析模块 (小程序实时轮询请求 - 阿里云 Qwen) ---
+# =========================================================================
+# ==================== 2. 核心分析模块 (Qwen-VL & Grok) ===================
+# =========================================================================
 @app.route('/analyze', methods=['POST'])
 def analyze():
     file = request.files.get('file')
@@ -261,12 +252,10 @@ def analyze():
         return jsonify({"error": str(e)}), 500
 
 
-# --- Grok 分析模块 ---
 @app.route('/analyze-grok', methods=['POST'])
 def analyze_grok():
     file = request.files.get('file')
-    if not file:
-        return jsonify({"error": "未上传文件"}), 400
+    if not file: return jsonify({"error": "未上传文件"}), 400
 
     filename = f"grok_{int(time.time())}_{secure_filename(file.filename)}"
     filepath = os.path.join(UPLOAD_FOLDER, filename)
@@ -306,7 +295,139 @@ def analyze_grok():
         return jsonify({"error": f"Grok 服务异常: {str(e)}"}), 500
 
 
-# --- 生成自定义线稿接口 ---
+# =========================================================================
+# =============== 【核心联动修改】3. 三分流智能构图与视觉测距闭环 =============
+# =========================================================================
+
+# 💡在 Prompt 中强制 AI 提取物理尺寸与画面占比，赋能前端视觉测距算法！
+PROMPT_TEMPLATES = {
+    "person": """
+你是一个专业的人像摄影指导大师。请分析这张图片，并结合用户当前的手机参数给出构图建议。
+【当前手机状态】：水平倾斜角 {tilt_angle} 度。
+【人像构图法则】：
+1. 人脸不应在正中心，应在画面上方的三分之一处（黄金分割线）。
+2. 头顶上方必须留有一定的空间（留白）。
+3. 画面必须保持水平（倾斜角应接近 0 度）。
+
+请严格判断当前画面是否符合标准。
+如果不完美，请给出一句简短的中文语音指令（控制在15个字以内）。
+【视觉测距强制要求】：请识别画面中主要人物的肩宽或脸宽，估算其占整张图片宽度的比例（用小数 subject_ratio 表示）。并预估该部位的真实物理宽度（单位：米，用 subject_real_width 表示，如成年人肩宽0.4，脸宽0.15）。同时返回部位名称 subject_name。
+""",
+    "object": """
+你是一个专业的静物/产品摄影指导大师。请分析这张图片，并结合用户当前的手机参数给出构图建议。
+【当前手机状态】：水平倾斜角 {tilt_angle} 度。
+【静物构图法则】：核心拍摄物体应该尽可能占据画面的中心位置，背景尽量干净。
+
+请严格判断当前画面是否符合标准。
+如果不完美，请给出一句简短的中文语音指令（控制在15个字以内）。
+【视觉测距强制要求】：请识别画面中的核心物品，精确估算其宽度占整张图片宽度的比例（用小数 subject_ratio 表示）。并预估该物品的真实物理宽度（单位：米，用 subject_real_width 表示）。同时返回物品名称 subject_name。
+""",
+    "scenery": """
+你是一个专业的风景风光摄影指导大师。请分析这张图片，并结合用户当前的手机参数给出构图建议。
+【当前手机状态】：水平倾斜角 {tilt_angle} 度。
+【风景构图法则】：画面中的地平线或海平面必须绝对水平。遵循三分法则。
+
+请严格判断当前画面是否符合标准。
+如果不完美，请给出一句简短的中文语音指令（控制在15个字以内）。
+【视觉测距强制要求】：请识别画面中最大的特征景物（如建筑、树木、车辆），估算其宽度占整张图片的比例（小数 subject_ratio）。并预估其真实物理宽度（单位：米，用 subject_real_width 表示，如普通汽车约 4.0 米）。同时返回景物名称 subject_name。
+"""
+}
+
+
+def call_smart_vision_model(img_base64, prompt):
+    """专门为智能构图调用的视觉分析函数，强行提取包含占比参数的 JSON"""
+    # 💡格式化 JSON 指令，告诉模型必须返回前端所需的计算参数
+    system_instruction = prompt + """
+
+请必须只返回合法的 JSON 格式，不要包含任何 markdown 标记，格式必须严格包含以下字段：
+{
+  "is_perfect": false, 
+  "advice": "请把手机靠近一点", 
+  "subject_ratio": 0.35, 
+  "subject_name": "马克杯", 
+  "subject_real_width": 0.08
+}"""
+
+    img_data_url = f"data:image/jpeg;base64,{img_base64}"
+
+    completion = client.chat.completions.create(
+        model="qwen-vl-plus",
+        messages=[
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": img_data_url}},
+                {"type": "text", "text": system_instruction}
+            ]},
+        ]
+    )
+    raw_content = completion.choices[0].message.content.strip()
+
+    if raw_content.startswith("```json"):
+        raw_content = raw_content[7:]
+    elif raw_content.startswith("```"):
+        raw_content = raw_content[3:]
+    if raw_content.endswith("```"):
+        raw_content = raw_content[:-3]
+
+    return json.loads(raw_content.strip())
+
+
+@app.route('/smart-analyze', methods=['POST'])
+def smart_analyze():
+    file = request.files.get('file')
+    if not file:
+        return jsonify({"error": "No image file provided"}), 400
+
+    filename = f"smart_{int(time.time())}_{secure_filename(file.filename)}"
+    filepath = os.path.join(UPLOAD_FOLDER, filename)
+    file.save(filepath)
+
+    with open(filepath, "rb") as f:
+        img_base64 = base64.b64encode(f.read()).decode()
+
+    mode = request.form.get('mode', 'person')
+    tilt_angle = request.form.get('tilt_angle', '0')
+
+    if mode not in PROMPT_TEMPLATES:
+        return jsonify({"error": "Invalid mode"}), 400
+
+    base_prompt = PROMPT_TEMPLATES[mode]
+    formatted_prompt = base_prompt.format(tilt_angle=tilt_angle)
+
+    try:
+        # 调用大模型
+        ai_result = call_smart_vision_model(img_base64, formatted_prompt)
+
+        # 💡将 AI 提取的占比和物理尺寸安全地传回给前端，完成视觉测距闭环！
+        return jsonify({
+            "code": 200,
+            "data": {
+                "mode": mode,
+                "is_perfect": ai_result.get("is_perfect", False),
+                "advice": ai_result.get("advice", "继续保持"),
+                "subject_ratio": float(ai_result.get("subject_ratio", 0.0)),
+                "subject_name": ai_result.get("subject_name", ""),
+                "subject_real_width": float(ai_result.get("subject_real_width", 0.0))
+            }
+        })
+
+    except Exception as e:
+        print(f"Smart AI Error: {str(e)}")
+        return jsonify({
+            "code": 500,
+            "error": "AI analysis failed",
+            "data": {
+                "is_perfect": False,
+                "advice": "识别超时，请调整手机稍后再试",
+                "subject_ratio": 0.0,
+                "subject_name": "",
+                "subject_real_width": 0.0
+            }
+        }), 500
+
+
+# =========================================================================
+# ==================== 4. 线稿、环境与模板管理 ==============================
+# =========================================================================
 @app.route('/generate-sketch', methods=['POST'])
 def generate_sketch():
     file = request.files.get('file')
@@ -331,7 +452,6 @@ def generate_sketch():
         return jsonify({"error": f"线稿生成失败: {str(e)}"}), 500
 
 
-# --- 3. 环境分析模块 ---
 @app.route('/analyze-env', methods=['POST'])
 def analyze_env():
     file = request.files.get('file')
@@ -360,7 +480,6 @@ def analyze_env():
         return jsonify({"error": str(e)}), 500
 
 
-# --- 4. 图像评分与模板存取模块 ---
 @app.route('/analyze-template', methods=['POST'])
 def analyze_template():
     file = request.files.get('file')
@@ -417,7 +536,9 @@ def delete_template():
         return jsonify({"error": str(e)}), 500
 
 
-# --- 5. 静态资源路由 ---
+# =========================================================================
+# ==================== 5. 静态资源路由 ======================================
+# =========================================================================
 @app.route('/uploads/<filename>')
 def uploaded_file(filename):
     return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
